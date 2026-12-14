@@ -104,6 +104,7 @@
 #include "bencoderesumedatastorage.h"
 #include "customstorage.h"
 #include "dbresumedatastorage.h"
+#include "diaglog.h"
 #include "downloadpriority.h"
 #include "extensiondata.h"
 #include "filesearcher.h"
@@ -689,6 +690,12 @@ SessionImpl::SessionImpl(QObject *parent)
             processTorrentShareLimits(torrent);
     });
 
+    // Diagnostic build: libtorrent logging, counters, heartbeat and shutdown progress (see diaglog.h).
+    m_diagLog = new DiagLog;
+    auto *diagHeartbeatTimer = new QTimer(this);
+    connect(diagHeartbeatTimer, &QTimer::timeout, this, [this] { if (m_diagLog) m_diagLog->heartbeat(); });
+    diagHeartbeatTimer->start(30'000);
+
     initializeNativeSession();
     configureComponents();
 
@@ -764,7 +771,15 @@ SessionImpl::SessionImpl(QObject *parent)
 
 SessionImpl::~SessionImpl()
 {
+    const auto diagMark = [this](const QString &step)
+    {
+        if (m_diagLog)
+            m_diagLog->mark(u"shutdown: "_s + step);
+    };
+
+    diagMark(u"begin"_s);
     m_nativeSession->pause();
+    diagMark(u"session paused"_s);
 
     const auto timeout = (m_shutdownTimeout >= 0) ? (static_cast<qint64>(m_shutdownTimeout) * 1000) : -1;
     const QDeadlineTimer shutdownDeadlineTimer {timeout};
@@ -778,28 +793,37 @@ SessionImpl::~SessionImpl()
 
     // Do some bittorrent related saving
     // After this, (ideally) no more important alerts will be generated/handled
+    diagMark(u"saving resume data"_s);
     saveResumeData();
+    diagMark(u"resume data saved"_s);
 
     saveStatistics();
+    diagMark(u"statistics saved"_s);
 
     // We must delete FilterParserThread
     // before we delete lt::session
     delete m_filterParser;
+    diagMark(u"filter parser deleted"_s);
 
     // We must delete PortForwarderImpl before
     // we delete lt::session
     delete Net::PortForwarder::instance();
+    diagMark(u"port forwarder deleted"_s);
 
     // We must stop "async worker" only after deletion
     // of all the components that could potentially use it
     m_asyncWorker->clear();
     m_asyncWorker->waitForDone();
+    diagMark(u"async worker done"_s);
 
     auto *nativeSessionProxy = new lt::session_proxy(m_nativeSession->abort());
+    diagMark(u"abort() returned"_s);
     delete m_nativeSession;
+    diagMark(u"native session deleted"_s);
 
     qDebug("Deleting resume data storage...");
     delete m_resumeDataStorage;
+    diagMark(u"resume data storage deleted"_s);
     LogMsg(tr("Saving resume data completed."));
 
     auto *sessionTerminateThread = QThread::create([nativeSessionProxy]()
@@ -810,10 +834,20 @@ SessionImpl::~SessionImpl()
     sessionTerminateThread->setObjectName("~SessionImpl sessionTerminateThread");
     connect(sessionTerminateThread, &QThread::finished, sessionTerminateThread, &QObject::deleteLater);
     sessionTerminateThread->start();
+    diagMark(u"waiting for libtorrent to terminate"_s);
     if (sessionTerminateThread->wait(shutdownDeadlineTimer))
+    {
         LogMsg(tr("BitTorrent session successfully finished."));
+        diagMark(u"libtorrent terminated"_s);
+    }
     else
+    {
         LogMsg(tr("Session shutdown timed out."));
+        diagMark(u"libtorrent termination timed out"_s);
+    }
+
+    delete m_diagLog;
+    m_diagLog = nullptr;
 }
 
 QString SessionImpl::getDHTBootstrapNodes() const
@@ -1982,7 +2016,8 @@ lt::settings_pack SessionImpl::loadLTSettings() const
         | lt::alert::port_mapping_notification
         | lt::alert::status_notification
         | lt::alert::storage_notification
-        | lt::alert::tracker_notification;
+        | lt::alert::tracker_notification
+        | DiagLog::alertCategories();
     settingsPack.set_int(lt::settings_pack::alert_mask, alertMask);
 
     settingsPack.set_int(lt::settings_pack::connection_speed, connectionSpeed());
@@ -6118,6 +6153,9 @@ void SessionImpl::readAlerts()
 
     // Some torrents may become "finished" after different alerts handling.
     processPendingFinishedTorrents();
+
+    if (m_diagLog)
+        m_diagLog->flush();
 }
 
 void SessionImpl::handleAddTorrentAlert(const lt::add_torrent_alert *alert)
@@ -6134,6 +6172,9 @@ void SessionImpl::handleAlert(lt::alert *alert)
 {
     try
     {
+        if (m_diagLog)
+            m_diagLog->logAlert(alert);
+
         switch (alert->type())
         {
 #ifdef QBT_USES_LIBTORRENT2
@@ -6557,6 +6598,9 @@ void SessionImpl::handleSessionErrorAlert(const lt::session_error_alert *alert) 
 
 void SessionImpl::handleSessionStatsAlert(const lt::session_stats_alert *alert)
 {
+    if (m_diagLog)
+        m_diagLog->logStats(alert);
+
     if (m_refreshEnqueued)
         m_refreshEnqueued = false;
     else

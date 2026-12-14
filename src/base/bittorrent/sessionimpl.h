@@ -78,6 +78,7 @@ namespace BitTorrent
     enum class MoveStorageMode;
     enum class MoveStorageContext;
 
+    class DiagLog;
     class InfoHash;
     class ResumeDataStorage;
     class Torrent;
@@ -850,6 +851,7 @@ namespace BitTorrent
         bool m_torrentsQueueChanged = false;
         bool m_needSaveTorrentsQueue = false;
         bool m_refreshEnqueued = false;
+        DiagLog *m_diagLog = nullptr;
         QTimer *m_seedingLimitTimer = nullptr;
         QTimer *m_resumeDataTimer = nullptr;
         // IP filtering
